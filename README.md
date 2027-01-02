@@ -50,6 +50,7 @@ lp -d HP_Laser_1008a /etc/hosts
 
 ## Troubleshooting
 
+- Queue paused with "USB send failed": connect and switch on the printer, then run `cupsenable HP_Laser_1008a`. The job is kept and prints again from the first page.
 - Check daemon logs: `tail -f /var/log/hp1008-usbd.log`
 - Check USB device state: `./build/hp1008-usbd --probe`
 - Check CUPS queue status: `lpstat -p HP_Laser_1008a -l`

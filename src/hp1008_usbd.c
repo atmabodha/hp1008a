@@ -13,11 +13,15 @@
  *      seizes the device/interface, switches Interface 0 back to Alt 0
  *      (class 7 / subclass 1 / protocol 2 = classic raw bidirectional),
  *      and streams the SPL3 payload to the Bulk OUT endpoint.
+ *   4. The CUPS connection stays open until the USB transfer ends. If it fails,
+ *      the queue is paused while the job is still active, so CUPS keeps the job
+ *      and prints it again once the queue is resumed.
  *
  * Usage:
  *   hp1008-usbd --probe                Dump connected HP USB printer info
  *   hp1008-usbd --send <file.spl>      Send a raw SPL3 file to USB printer
- *   hp1008-usbd --daemon [--port 9108] Run local loopback print bridge daemon
+ *   hp1008-usbd --daemon [--port 9108] [--queue NAME]
+ *                                      Run local loopback print bridge daemon
  *
  * Build:
  *   clang -O2 -Wall -Wextra src/hp1008_usbd.c -o build/hp1008-usbd \
@@ -34,6 +38,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,11 +46,15 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #define HP_VENDOR_ID            0x03F0
 #define HP_1008A_PRODUCT_ID     0x069E
 #define DEFAULT_LISTEN_PORT     9108
+#define DEFAULT_QUEUE_NAME      "HP_Laser_1008a"
 #define USB_CHUNK_SIZE          16384
 #define USB_NO_DATA_TIMEOUT_MS  60000
 #define USB_COMP_TIMEOUT_MS     120000
@@ -451,9 +460,37 @@ static uint8_t *read_fd_all(int fd, size_t *out_len) {
     return buf;
 }
 
-static int run_daemon(uint16_t port, uint16_t target_pid) {
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+/* Pause the CUPS queue. The active job goes back to pending, not completed. */
+static void pause_queue(const char *queue) {
+    char *const args[] = {
+        "cupsdisable", "-r",
+        "USB send failed. Check that the printer is connected and on, then resume.",
+        (char *)queue, NULL
+    };
+    pid_t child = 0;
+    int status = 0;
+    int err = posix_spawn(&child, "/usr/sbin/cupsdisable", NULL, NULL, args, environ);
+    if (err != 0) {
+        fprintf(stderr, "ERROR: hp1008-usbd: cannot run cupsdisable: %s\n", strerror(err));
+        return;
+    }
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR)
+            return;
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        fprintf(stderr, "INFO: hp1008-usbd: queue %s is paused\n", queue);
+    else
+        fprintf(stderr, "ERROR: hp1008-usbd: cupsdisable %s failed\n", queue);
+}
+
+static int run_daemon(uint16_t port, uint16_t target_pid, const char *queue) {
+    /* No SA_RESTART (signal() would set it), so a stop request interrupts accept(). */
+    struct sigaction stop_action;
+    memset(&stop_action, 0, sizeof(stop_action));
+    stop_action.sa_handler = handle_signal;
+    sigaction(SIGINT, &stop_action, NULL);
+    sigaction(SIGTERM, &stop_action, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -499,20 +536,30 @@ static int run_daemon(uint16_t port, uint16_t target_pid) {
 
         size_t job_len = 0;
         uint8_t *job_data = read_fd_all(cli, &job_len);
-        close(cli);
 
         if (!job_data) {
             fprintf(stderr, "ERROR: hp1008-usbd: failed reading job from socket\n");
+            close(cli);
             continue;
         }
 
+        bool failed = false;
         if (job_len > 0) {
             fprintf(stderr, "INFO: hp1008-usbd: received %zu-byte job from CUPS\n", job_len);
             if (!send_buffer_to_usb(job_data, job_len, target_pid)) {
                 fprintf(stderr, "ERROR: hp1008-usbd: failed delivering job to USB printer\n");
+                failed = true;
+                /* Must happen before close(): closing completes the job. */
+                pause_queue(queue);
             }
         }
+        close(cli);
         free(job_data);
+        if (failed) {
+            /* CUPS clears the reason while ending the job, so set it again. */
+            sleep(2);
+            pause_queue(queue);
+        }
     }
 
     close(srv);
@@ -525,7 +572,8 @@ static void print_usage(const char *prog) {
             "Usage:\n"
             "  %s --probe                     Inspect connected HP USB printer\n"
             "  %s --send <file.spl>           Send raw SPL3 file directly via USB\n"
-            "  %s --daemon [--port 9108]      Run loopback socket-to-USB daemon\n",
+            "  %s --daemon [--port 9108] [--queue NAME]\n"
+            "                                 Run loopback socket-to-USB daemon\n",
             prog, prog, prog);
 }
 
@@ -535,6 +583,7 @@ int main(int argc, char *argv[]) {
     const char *send_path = NULL;
     uint16_t port = DEFAULT_LISTEN_PORT;
     uint16_t target_pid = 0;
+    const char *queue = DEFAULT_QUEUE_NAME;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--probe") == 0) {
@@ -545,6 +594,8 @@ int main(int argc, char *argv[]) {
             send_path = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = (uint16_t)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--queue") == 0 && i + 1 < argc) {
+            queue = argv[++i];
         } else if (strcmp(argv[i], "--pid") == 0 && i + 1 < argc) {
             target_pid = (uint16_t)strtoul(argv[++i], NULL, 0);
         } else {
@@ -578,7 +629,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (mode_daemon) {
-        return run_daemon(port, target_pid);
+        return run_daemon(port, target_pid, queue);
     }
 
     print_usage(argv[0]);

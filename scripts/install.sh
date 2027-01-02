@@ -43,6 +43,11 @@ bash "$ROOT_DIR/scripts/disable-ippusb.sh"
 
 echo "Installing LaunchDaemon to $PLIST_DEST..."
 launchctl bootout system/local.hp1008.usbd 2>/dev/null || true
+# Wait for the old daemon to exit; bootstrap fails while it is still stopping.
+for _ in {1..30}; do
+    launchctl print system/local.hp1008.usbd >/dev/null 2>&1 || break
+    sleep 1
+done
 install -o root -g wheel -m 644 "$ROOT_DIR/launchd/local.hp1008.usbd.plist" "$PLIST_DEST"
 launchctl bootstrap system "$PLIST_DEST"
 launchctl kickstart -k system/local.hp1008.usbd 2>/dev/null || true

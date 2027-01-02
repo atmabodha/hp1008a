@@ -17,6 +17,15 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+# Print the full ippusb label found on each input line. Labels contain spaces
+# (e.g. "com.apple.print.ippusb.HP Inc..HP Laser 1008a.SERIAL"), so take the
+# whole quoted string, or everything to the end of an unquoted line.
+extract_labels() {
+    sed -n \
+        -e 's/.*"\(com\.apple\.print\.ippusb\.[^"]*\)".*/\1/p' -e t \
+        -e 's/.*\(com\.apple\.print\.ippusb\..*[^[:space:]]\)[[:space:]]*$/\1/p'
+}
+
 # Find matching launchd labels in the system domain
 LABELS=()
 while IFS= read -r line; do
@@ -25,10 +34,10 @@ while IFS= read -r line; do
     fi
 done < <(
     {
-        launchctl list 2>/dev/null | awk '{print $3}'
-        launchctl print system 2>/dev/null | grep -oE 'com\.apple\.print\.ippusb\.[^[:space:]"'"'"')]+' || true
-        launchctl print-disabled system 2>/dev/null | sed -n 's/.*"\(com\.apple\.print\.ippusb\.[^"]*\)".*/\1/p'
-    } | grep -iE 'com\.apple\.print\.ippusb\..*(1008|1003|1006|HP)' | sort -u || true
+        launchctl list 2>/dev/null || true
+        launchctl print system 2>/dev/null || true
+        launchctl print-disabled system 2>/dev/null || true
+    } | extract_labels | grep -E 'HP.*Laser.*100[368]' | sort -u || true
 )
 
 # Also derive expected label from any running ippusbd process for HP Laser 100x
@@ -58,7 +67,7 @@ done
 for pid in "${PIDS[@]:-}"; do
     [[ -z "$pid" ]] && continue
     # Inspect procinfo to discover exact dynamic launchd label before killing
-    DYN_LBL=$(launchctl procinfo "$pid" 2>/dev/null | grep -oE 'com\.apple\.print\.ippusb\.[^[:space:]"'"'"')]+' | head -n 1 || true)
+    DYN_LBL=$(launchctl procinfo "$pid" 2>/dev/null | extract_labels | head -n 1 || true)
     if [[ -n "$DYN_LBL" && "$DYN_LBL" == com.apple.print.ippusb.* ]]; then
         echo "  Disabling dynamic service system/$DYN_LBL (pid $pid)"
         launchctl disable "system/$DYN_LBL" 2>/dev/null || true
